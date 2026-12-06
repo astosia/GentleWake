@@ -50,7 +50,8 @@
 #define STATE_KEY 51
 #define SETTINGSVER_KEY 99
 
-#define SETTINGS_VER 1
+// Settings version 2: sound_delay is saved in seconds (it was minutes)
+#define SETTINGS_VER 2
 
 // Accelerometer smoothing constants (Numerator and Denominator - Num. divided by Den. must be less than 1. Higher = smoother, slower. Lower = faster, less smooth)
 // #define FILTER_K_NUM 1
@@ -587,7 +588,7 @@ static AppTimer *s_tone_timer = NULL;
 static time_t s_sound_start = 0;  // when the sound started in the current ring (for the volume ramp)
 static bool s_tone_ok = false;    // whether the system sound started
 
-// Staged wake-up ("Sound Delay"): each ring vibrates on its own for sound_delay minutes, then
+// Staged wake-up ("Sound Delay"): each ring vibrates on its own for sound_delay seconds, then
 // the sound joins in. s_sound_released is false during that vibration-only window.
 static bool s_sound_released = true;
 static AppTimer *s_sound_delay_timer = NULL;
@@ -612,7 +613,7 @@ static uint64_t now_ms() {
 static uint32_t sound_delay_secs() {
   if (s_settings.alarm_sound == AS_Off || s_settings.alarm_sound >= AS_Count) return 0;
   if (s_settings.vibe_with_sound == VWS_Never) return 0;
-  return (s_settings.sound_delay > MAX_SOUND_DELAY ? MAX_SOUND_DELAY : s_settings.sound_delay) * 60;
+  return (s_settings.sound_delay > MAX_SOUND_DELAY) ? MAX_SOUND_DELAY : s_settings.sound_delay;
 }
 
 // Stops the speaker, but only if it is actually playing (stopping it mid-tone, or when it is
@@ -1474,6 +1475,12 @@ static void init(void) {
   if (persist_exists(SETTINGS_KEY)) {
     switch (persist_int(SETTINGSVER_KEY, 1)) {
       case 1:
+        persist_read_data(SETTINGS_KEY, &s_settings, sizeof(s_settings));
+        // Version 1 saved the Sound Delay in minutes (1-3); it's now in seconds
+        if (s_settings.sound_delay >= 1 && s_settings.sound_delay <= 3) s_settings.sound_delay *= 60;
+        save_settings(NULL);
+        break;
+      case 2:
       default:
         persist_read_data(SETTINGS_KEY, &s_settings, sizeof(s_settings));
         break;

@@ -271,6 +271,16 @@ static const char* alarm_sound_name(uint8_t sound) {
   }
 }
 
+// Sound Delay options, in seconds
+static const uint8_t SOUND_DELAY_OPTIONS[] = {0, 15, 30, 45, 60, 120, 180};
+
+// The Sound Delay option after the current one (back to Off after the last)
+static uint8_t next_sound_delay(uint8_t current) {
+  for (uint8_t i = 0; i < ARRAY_LENGTH(SOUND_DELAY_OPTIONS); i++)
+    if (SOUND_DELAY_OPTIONS[i] > current) return SOUND_DELAY_OPTIONS[i];
+  return 0;
+}
+
 // Name shown in the menu for each "Vibrate With Sound" option
 static const char* vibe_with_sound_name(uint8_t option) {
   switch (option) {
@@ -530,14 +540,16 @@ static void menu_draw_row_callback(GContext* ctx, const Layer *cell_layer, MenuI
               draw_cell(ctx, cell_layer, "Alarm Sound", alarm_sound_name(s_settings->alarm_sound), NULL);
               break;
             case MAIN_MENU_SOUNDDELAY_ITEM: {
-              // Minutes of vibration only before the sound starts (staged wake-up)
+              // Seconds of vibration only before the sound starts (staged wake-up)
               char delay_str[24];
               if (s_settings->vibe_with_sound == VWS_Never && s_settings->sound_delay > 0)
                 strcpy(delay_str, "Off (vibe: Never)");
               else if (s_settings->sound_delay == 0)
                 strcpy(delay_str, "Off - sound at once");
+              else if (s_settings->sound_delay < 60)
+                snprintf(delay_str, sizeof(delay_str), "Vibe %d sec first", s_settings->sound_delay);
               else
-                snprintf(delay_str, sizeof(delay_str), "Vibe %d min first", s_settings->sound_delay);
+                snprintf(delay_str, sizeof(delay_str), "Vibe %d min first", s_settings->sound_delay / 60);
               draw_cell(ctx, cell_layer, "Sound Delay", delay_str, NULL);
               break;
             }
@@ -783,8 +795,8 @@ static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, v
               preview_alarm_sound();
               break;
             case MAIN_MENU_SOUNDDELAY_ITEM:
-              // Cycle Off, 1, 2, 3 minutes
-              s_settings->sound_delay = (s_settings->sound_delay >= MAX_SOUND_DELAY) ? 0 : s_settings->sound_delay + 1;
+              // Move to the next option (Off, 15/30/45 seconds, 1/2/3 minutes)
+              s_settings->sound_delay = next_sound_delay(s_settings->sound_delay);
               break;
             case MAIN_MENU_SOUNDONLY_ITEM:
               // Cycle Always, Until sound, Never

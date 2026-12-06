@@ -110,7 +110,7 @@ typedef enum VibeWithSound {
 } VibeWithSound;
 
 #define DEFAULT_START_VOLUME 20   // used when sound_start_volume is 0 (not set yet)
-#define MAX_SOUND_DELAY 3         // longest Sound Delay option, in minutes
+#define MAX_SOUND_DELAY 180       // longest Sound Delay option, in seconds (3 minutes)
 
 typedef enum GooBMode {
   GM_Off = 0,
@@ -138,7 +138,9 @@ struct Settings_st {
   uint8_t vibe_with_sound;      // VibeWithSound value. (Was a yes/no setting: old "No" = 1 =
                                 // VWS_UntilSound, which is what it did, so saved settings carry over)
   uint8_t sound_start_volume;   // starting volume in % (0 = DEFAULT_START_VOLUME)
-  // Added in 4.2: minutes of vibration only before the sound starts (0 = sound starts at once)
+  // Added in 4.2: seconds of vibration only before the sound starts (0 = sound starts at once).
+  // One of the SOUND_DELAY_OPTIONS in settings.c. (Saved as minutes, 1-3, before settings
+  // version 2; converted when loaded - see init() in gentlewake.c.)
   uint8_t sound_delay;
 } __attribute__((__packed__));
 
