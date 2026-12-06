@@ -101,7 +101,16 @@ typedef enum AlarmSound {
   AS_Count = AS_SysFirst + SYS_TONE_COUNT
 } AlarmSound;
 
+// "Vibrate With Sound" options: whether the watch vibrates while the alarm sound is playing
+typedef enum VibeWithSound {
+  VWS_Always = 0,       // vibrate the whole time
+  VWS_UntilSound = 1,   // vibrate until the sound starts (e.g. during a Sound Delay), then sound only
+  VWS_Never = 2,        // sound only from the start (Sound Delay doesn't apply)
+  VWS_Count = 3
+} VibeWithSound;
+
 #define DEFAULT_START_VOLUME 20   // used when sound_start_volume is 0 (not set yet)
+#define MAX_SOUND_DELAY 3         // longest Sound Delay option, in minutes
 
 typedef enum GooBMode {
   GM_Off = 0,
@@ -126,8 +135,11 @@ struct Settings_st {
   uint8_t goob_monitor_period;
   // Added in 4.1 at the end of the struct, so settings saved by older versions load these as 0
   uint8_t alarm_sound;          // AlarmSound value (0 = off)
-  bool sound_only;              // true = don't vibrate when a sound is playing (0 = vibrate too)
+  uint8_t vibe_with_sound;      // VibeWithSound value. (Was a yes/no setting: old "No" = 1 =
+                                // VWS_UntilSound, which is what it did, so saved settings carry over)
   uint8_t sound_start_volume;   // starting volume in % (0 = DEFAULT_START_VOLUME)
+  // Added in 4.2: minutes of vibration only before the sound starts (0 = sound starts at once)
+  uint8_t sound_delay;
 } __attribute__((__packed__));
 
 typedef enum AlarmDay {

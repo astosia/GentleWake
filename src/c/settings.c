@@ -14,7 +14,7 @@
 
 #define NUM_MAIN_MENU_ALARM_ITEMS 1
 #if ALARM_SOUND
-#define NUM_MAIN_MENU_MISC_ITEMS 9
+#define NUM_MAIN_MENU_MISC_ITEMS 10
 #else
 #define NUM_MAIN_MENU_MISC_ITEMS 6
 #endif
@@ -38,8 +38,9 @@
 #define MAIN_MENU_AUTOCLOSE_ITEM 4
 #define MAIN_MENU_VIBEPATTERN_ITEM 5
 #define MAIN_MENU_ALARMSOUND_ITEM 6
-#define MAIN_MENU_SOUNDONLY_ITEM 7
-#define MAIN_MENU_STARTVOLUME_ITEM 8
+#define MAIN_MENU_SOUNDDELAY_ITEM 7
+#define MAIN_MENU_SOUNDONLY_ITEM 8
+#define MAIN_MENU_STARTVOLUME_ITEM 9
 
 #define MAIN_MENU_SMARTALARM_ITEM 0
 #define MAIN_MENU_SMARTPERIOD_ITEM 1
@@ -267,6 +268,15 @@ static const char* alarm_sound_name(uint8_t sound) {
     case AS_Chime: return "Chime";
     case AS_Beeps: return "Beeps";
     default:       return (sound < AS_Count) ? sys_tone_name(sound - AS_SysFirst) : "???";
+  }
+}
+
+// Name shown in the menu for each "Vibrate With Sound" option
+static const char* vibe_with_sound_name(uint8_t option) {
+  switch (option) {
+    case VWS_UntilSound: return "Until sound starts";
+    case VWS_Never:      return "Never (sound only)";
+    default:             return "Always";
   }
 }
 
@@ -519,10 +529,22 @@ static void menu_draw_row_callback(GContext* ctx, const Layer *cell_layer, MenuI
               // Show the alarm sound setting
               draw_cell(ctx, cell_layer, "Alarm Sound", alarm_sound_name(s_settings->alarm_sound), NULL);
               break;
+            case MAIN_MENU_SOUNDDELAY_ITEM: {
+              // Minutes of vibration only before the sound starts (staged wake-up)
+              char delay_str[24];
+              if (s_settings->vibe_with_sound == VWS_Never && s_settings->sound_delay > 0)
+                strcpy(delay_str, "Off (vibe: Never)");
+              else if (s_settings->sound_delay == 0)
+                strcpy(delay_str, "Off - sound at once");
+              else
+                snprintf(delay_str, sizeof(delay_str), "Vibe %d min first", s_settings->sound_delay);
+              draw_cell(ctx, cell_layer, "Sound Delay", delay_str, NULL);
+              break;
+            }
             case MAIN_MENU_SOUNDONLY_ITEM:
               // Whether to vibrate as well as playing the sound
-              draw_cell(ctx, cell_layer, "Vibrate With Sound", 
-                                   s_settings->sound_only ? "No (sound only)" : "Yes", NULL);
+              draw_cell(ctx, cell_layer, "Vibe With Sound", 
+                                   vibe_with_sound_name(s_settings->vibe_with_sound), NULL);
               break;
             case MAIN_MENU_STARTVOLUME_ITEM: {
               // Volume the alarm sound starts at (it rises to 100%). Apps' sounds are scaled by the
@@ -627,7 +649,7 @@ static void menu_draw_row_callback(GContext* ctx, const Layer *cell_layer, MenuI
           // Set One-Time alarm
           gen_alarm_str(&(s_settings->one_time_alarm), alarmtimestr, sizeof(alarmtimestr));
           if (s_settings->one_time_alarm.enabled)
-            snprintf(alarmstr, sizeof(alarmstr), "%s: Hold = off", alarmtimestr);  //10:00AM: Hold = off
+            snprintf(alarmstr, sizeof(alarmstr), "%s: Hold = off", alarmtimestr);     //10:00AM: Hold = off, shortened to fit on one line at larger size
           else
             snprintf(alarmstr, sizeof(alarmstr), "%s: Hold to turn on", alarmtimestr);//OFF: Hold to turn on
       
@@ -760,8 +782,13 @@ static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, v
               s_settings->alarm_sound = (s_settings->alarm_sound + 1) % AS_Count;
               preview_alarm_sound();
               break;
+            case MAIN_MENU_SOUNDDELAY_ITEM:
+              // Cycle Off, 1, 2, 3 minutes
+              s_settings->sound_delay = (s_settings->sound_delay >= MAX_SOUND_DELAY) ? 0 : s_settings->sound_delay + 1;
+              break;
             case MAIN_MENU_SOUNDONLY_ITEM:
-              s_settings->sound_only = !s_settings->sound_only;
+              // Cycle Always, Until sound, Never
+              s_settings->vibe_with_sound = (s_settings->vibe_with_sound + 1) % VWS_Count;
               break;
             case MAIN_MENU_STARTVOLUME_ITEM:
               // Cycle 10%, 20% ... 100%, and play the sound at the new volume

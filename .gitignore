@@ -20,3 +20,6 @@ pebble-venv/
 
 # Ignore wsl zone identifiers
 *:Zone.Identifier
+
+# Ignore zip files
+*.zip

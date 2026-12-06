@@ -584,8 +584,36 @@ static SpeakerNote s_alarm_notes[MAX_ALARM_NOTES];
 #define TONE_GAP_MS 1000          // pause between repeats of a system sound
 #define VOLUME_RAMP_SECS 60       // system sounds reach full volume after this long
 static AppTimer *s_tone_timer = NULL;
-static time_t s_sound_start = 0;  // when the current ringing started (for the volume ramp)
+static time_t s_sound_start = 0;  // when the sound started in the current ring (for the volume ramp)
 static bool s_tone_ok = false;    // whether the system sound started
+
+// Staged wake-up ("Sound Delay"): each ring vibrates on its own for sound_delay minutes, then
+// the sound joins in. s_sound_released is false during that vibration-only window.
+static bool s_sound_released = true;
+static AppTimer *s_sound_delay_timer = NULL;
+
+// The alarm step that is currently playing, so that the sound can join part-way through it
+// when the Sound Delay ends (see handle_sound_delay_timer)
+static const uint32_t *s_step_segments = NULL;
+static uint8_t s_step_num_segments = 0;
+static uint32_t s_step_ms = 0;
+static uint64_t s_step_start_ms = 0;
+
+// Current time in milliseconds
+static uint64_t now_ms() {
+  time_t secs;
+  uint16_t ms;
+  time_ms(&secs, &ms);
+  return ((uint64_t)secs * 1000) + ms;
+}
+
+// Length of the vibration-only window at the start of each ring, in seconds
+// (none with "Vibrate With Sound: Never", which is sound only from the start)
+static uint32_t sound_delay_secs() {
+  if (s_settings.alarm_sound == AS_Off || s_settings.alarm_sound >= AS_Count) return 0;
+  if (s_settings.vibe_with_sound == VWS_Never) return 0;
+  return (s_settings.sound_delay > MAX_SOUND_DELAY ? MAX_SOUND_DELAY : s_settings.sound_delay) * 60;
+}
 
 // Stops the speaker, but only if it is actually playing (stopping it mid-tone, or when it is
 // already idle, can make the speaker pop)
@@ -601,7 +629,8 @@ static uint8_t start_volume() {
   return s_settings.sound_start_volume ? s_settings.sound_start_volume : DEFAULT_START_VOLUME;
 }
 
-// Volume for a system sound: rises from the starting volume to 100% over VOLUME_RAMP_SECS
+// Volume of the alarm sound: rises from the starting volume to 100% over VOLUME_RAMP_SECS,
+// counted from when the sound started in this ring (after any Sound Delay)
 static uint8_t tone_volume() {
   uint8_t start = start_volume();
   time_t elapsed = time(NULL) - s_sound_start;
@@ -610,11 +639,37 @@ static uint8_t tone_volume() {
   return start + ((100 - start) * elapsed) / VOLUME_RAMP_SECS;
 }
 
-static void play_system_tone() {
+// Plays the chosen system sound, starting offset_ms into it. (A non-zero offset is used when the
+// Reveille sound joins the Reveille vibration part-way through, after a Sound Delay. A note that
+// would be cut in half is replaced by silence, so the sound starts cleanly on the next note.)
+static void play_system_tone_from(uint32_t offset_ms) {
   const SpeakerNote *notes;
   uint16_t count = sys_tone_get(s_settings.alarm_sound - AS_SysFirst, &notes, 0);
   stop_speaker_if_playing();
-  s_tone_ok = speaker_play_notes(notes, count, tone_volume());
+  if (offset_ms == 0) {
+    s_tone_ok = speaker_play_notes(notes, count, tone_volume());
+    return;
+  }
+  uint16_t n = 0;
+  uint32_t t = 0;
+  for (uint16_t i = 0; i < count && n < MAX_ALARM_NOTES; i++) {
+    uint32_t end = t + notes[i].duration_ms;
+    if (end > offset_ms) {
+      s_alarm_notes[n] = notes[i];
+      if (t < offset_ms) {
+        s_alarm_notes[n].midi_note = 0;
+        s_alarm_notes[n].duration_ms = end - offset_ms;
+      }
+      n++;
+    }
+    t = end;
+  }
+  while (n > 0 && s_alarm_notes[n - 1].midi_note == 0) n--;
+  s_tone_ok = (n > 0) && speaker_play_notes(s_alarm_notes, n, tone_volume());
+}
+
+static void play_system_tone() {
+  play_system_tone_from(0);
 }
 
 static void handle_tone_timer(void *data) {
@@ -644,32 +699,50 @@ static bool add_alarm_note(uint16_t *n, uint32_t *total_ms, uint32_t max_ms, uin
   return true;
 }
 
-// Plays the sound for one step of the alarm. Returns true if a sound is playing.
-// - Chime and Beeps are timed to match this step's vibration segments (which alternate on/off,
-//   starting with on), trimmed to max_ms so they always finish before the next step starts and
-//   never need cutting off (which pops). Their volume rises step by step to 100%.
-// - System sounds start on the first step and then loop on their own (handle_speaker_finished).
-//   If one was interrupted (e.g. by a notification), it is restarted on a later step.
+// Plays the sound for the current alarm step (s_step_*), starting offset_ms into the step.
+// The offset is 0 at the start of a step, or part-way through when the Sound Delay ends.
+// Returns true if a sound is playing. Nothing plays during the Sound Delay.
+// - Chime and Beeps are timed to match the step's vibration segments (which alternate on/off,
+//   starting with on), and end 150 ms before the next step starts so they never need cutting
+//   off (which pops). When joining part-way, a buzz already under way is left silent, so the
+//   sound starts cleanly with the next buzz.
+// - System sounds start once and then loop on their own (handle_speaker_finished). If one was
+//   interrupted (e.g. by a notification), it is restarted on a later step.
 //   A sound that matches the vibration (s_tone_synced) instead restarts with every step, so the
 //   two stay in time. It is shorter than the step, so it has always finished by then.
-static bool alarm_step_sound(const uint32_t *segments, uint8_t num_segments, uint8_t step, uint8_t num_steps, uint32_t max_ms) {
+// The volume rises from the starting volume over the first minute of sound (tone_volume).
+static bool alarm_step_sound(uint32_t offset_ms) {
   uint8_t mode = s_settings.alarm_sound;
-  if (mode == AS_Off || mode >= AS_Count || speaker_is_muted()) return false;
+  if (mode == AS_Off || mode >= AS_Count || !s_sound_released || speaker_is_muted()) return false;
   
   if (mode >= AS_SysFirst) {
-    if (step == 0) s_sound_start = time(NULL);
-    if (s_tone_synced || (s_tone_timer == NULL && speaker_get_status() == SpeakerStatusIdle))
+    if (s_tone_synced)
+      play_system_tone_from(offset_ms);
+    else if (s_tone_timer == NULL && speaker_get_status() == SpeakerStatusIdle)
       play_system_tone();
     return s_tone_ok;
   }
   
+  if (s_step_segments == NULL || offset_ms + 150 >= s_step_ms) return false;
+  uint32_t max_ms = s_step_ms - 150 - offset_ms;
   bool chime = (mode == AS_Chime);
   uint16_t n = 0;
   uint8_t on_count = 0;
   uint32_t total_ms = 0;
+  uint32_t seg_start = 0;
   
-  for (uint8_t i = 0; i < num_segments; i++) {
-    uint32_t dur = segments[i];
+  for (uint8_t i = 0; i < s_step_num_segments; i++) {
+    uint32_t seg_end = seg_start + s_step_segments[i];
+    uint32_t dur = s_step_segments[i];
+    bool partial = (seg_start < offset_ms);
+    if (i % 2 == 0) on_count++;
+    seg_start = seg_end;
+    if (seg_end <= offset_ms) continue;          // already over
+    if (partial) {
+      // Under way when the sound joins: leave the rest of it silent
+      if (!add_alarm_note(&n, &total_ms, max_ms, 0, SpeakerWaveformSine, seg_end - offset_ms)) break;
+      continue;
+    }
     bool ok;
     if (i % 2 == 0) {
       // "On" segment
@@ -677,14 +750,13 @@ static bool alarm_step_sound(const uint32_t *segments, uint8_t num_segments, uin
         // Soft sine chime: a short "ding" (alternating E5 and C5) followed by a rest for the
         // remainder of the segment, so it sounds like a bell rather than a continuous tone
         uint32_t ding = dur < 250 ? dur : 250;
-        ok = add_alarm_note(&n, &total_ms, max_ms, (on_count % 2) ? 72 : 76, SpeakerWaveformSine, ding);
+        ok = add_alarm_note(&n, &total_ms, max_ms, (on_count % 2) ? 76 : 72, SpeakerWaveformSine, ding);
         if (ok && dur > ding)
           ok = add_alarm_note(&n, &total_ms, max_ms, 0, SpeakerWaveformSine, dur - ding);
       } else {
         // Beep for exactly as long as the motor buzzes (C6, square wave)
         ok = add_alarm_note(&n, &total_ms, max_ms, 84, SpeakerWaveformSquare, dur);
       }
-      on_count++;
     } else {
       // "Off" segment: silence
       ok = add_alarm_note(&n, &total_ms, max_ms, 0, SpeakerWaveformSine, dur);
@@ -696,15 +768,51 @@ static bool alarm_step_sound(const uint32_t *segments, uint8_t num_segments, uin
   while (n > 0 && s_alarm_notes[n - 1].midi_note == 0) n--;
   if (n == 0) return false;
   
-  // Volume rises from the starting volume on the first step to full volume on the last
-  uint8_t start = start_volume();
-  uint8_t volume = (num_steps > 1) ? start + ((100 - start) * step) / (num_steps - 1) : 100;
-  
   // The previous step's sound should have finished by now (see max_ms), but make sure
   stop_speaker_if_playing();
-  return speaker_play_notes(s_alarm_notes, n, volume);
+  return speaker_play_notes(s_alarm_notes, n, tone_volume());
+}
+
+// Called when the Sound Delay ends: the sound joins the alarm, part-way through the current step
+static void handle_sound_delay_timer(void *data) {
+  s_sound_delay_timer = NULL;
+  if (!alarm_ringing()) return;
+  s_sound_released = true;
+  s_sound_start = time(NULL);
+  uint64_t offset = now_ms() - s_step_start_ms;
+  if (offset < s_step_ms) alarm_step_sound((uint32_t)offset);
+  // (With "Vibrate With Sound: Until sound", the rest of this step's vibration is already queued, so the
+  // vibration stops from the next step)
 }
 #endif
+
+// When the current ring started (each ring after a snooze is a new ring)
+static time_t s_ring_start = 0;
+
+// Extra seconds each ring lasts because of the Sound Delay, so the sound still plays for the
+// usual length before the alarm auto-snoozes
+static uint32_t ring_extra_secs() {
+#if ALARM_SOUND
+  return sound_delay_secs();
+#else
+  return 0;
+#endif
+}
+
+// Called at the start of every ring: starts the vibration-only window if a Sound Delay is set
+static void begin_ring() {
+  s_ring_start = time(NULL);
+#if ALARM_SOUND
+  if (s_sound_delay_timer) {
+    app_timer_cancel(s_sound_delay_timer);
+    s_sound_delay_timer = NULL;
+  }
+  uint32_t delay = sound_delay_secs();
+  s_sound_released = (delay == 0);
+  s_sound_start = s_ring_start;
+  if (delay > 0) s_sound_delay_timer = app_timer_register(delay * 1000, handle_sound_delay_timer, NULL);
+#endif
+}
 
 // Stops any alarm sound that is playing
 static void stop_alarm_sound() {
@@ -712,6 +820,10 @@ static void stop_alarm_sound() {
   if (s_tone_timer) {
     app_timer_cancel(s_tone_timer);
     s_tone_timer = NULL;
+  }
+  if (s_sound_delay_timer) {
+    app_timer_cancel(s_sound_delay_timer);
+    s_sound_delay_timer = NULL;
   }
   s_tone_ok = false;
   stop_speaker_if_playing();
@@ -810,16 +922,20 @@ static void alarm_pattern_finished() {
 
 // Starts one step of the alarm: its vibration and any sound. step_ms is the time until the next step.
 // tone_synced is true when the system sound matches this vibration and should restart with it.
-static void alarm_step(VibePattern pat, uint8_t step, uint8_t num_steps, uint32_t step_ms, bool tone_synced) {
+static void alarm_step(VibePattern pat, uint32_t step_ms, bool tone_synced) {
   bool vibrate = true;
 #if ALARM_SOUND
   s_tone_synced = tone_synced;
-  // Sounds timed to the vibration must end 150 ms before the next step starts
-  bool sound_playing = alarm_step_sound(pat.durations, pat.num_segments, step, num_steps, step_ms - 150);
-  // "Vibrate With Sound: No" skips the vibration, but only if a sound is actually playing.
-  // If the speaker is muted (e.g. Quiet Time) or unavailable, vibrate anyway so the alarm
-  // is never silent.
-  if (sound_playing && s_settings.sound_only) vibrate = false;
+  s_step_segments = pat.durations;
+  s_step_num_segments = pat.num_segments;
+  s_step_ms = step_ms;
+  s_step_start_ms = now_ms();
+  bool sound_playing = alarm_step_sound(0);
+  // "Vibrate With Sound: Until sound" and "Never" skip the vibration, but only if a sound is
+  // actually playing. So "Until sound" vibrates during a Sound Delay, and if the speaker is
+  // muted (e.g. Quiet Time) or unavailable, every option vibrates so the alarm is never silent.
+  if (sound_playing && (s_settings.vibe_with_sound == VWS_UntilSound ||
+                        s_settings.vibe_with_sound == VWS_Never)) vibrate = false;
 #endif
   if (vibrate) vibes_enqueue_custom_pattern(pat);
 }
@@ -834,6 +950,8 @@ static void vibe_alarm() {
   if ((s_alarm_active || s_goob_active) && ! s_state.snoozing) {
     // If still active and not snoozing
     
+    if (s_vibe_count == 0) begin_ring();
+    
 #if SYSTEM_VIBES
     if (s_settings.vibe_pattern >= VP_SysFirst && s_settings.vibe_pattern < VP_COUNT) {
       // System pattern: play the whole pattern each step, with the system's pause between repeats.
@@ -846,7 +964,10 @@ static void vibe_alarm() {
       pat.num_segments = sys_vibe_get(s_settings.vibe_pattern - VP_SysFirst, s_sys_vibe_buf,
                                       MAX_SYS_VIBE_SEGMENTS, 0, &play_ms, &gap_ms);
       uint32_t step_ms = play_ms + gap_ms;
-      uint8_t num_steps = (SYS_VIBE_RING_MS + step_ms - 1) / step_ms;
+      // Repeat for the usual ring length, plus any Sound Delay
+      uint32_t ring_ms = SYS_VIBE_RING_MS + (ring_extra_secs() * 1000);
+      uint32_t num_steps = (ring_ms + step_ms - 1) / step_ms;
+      if (num_steps > 255) num_steps = 255;
       
       if (s_vibe_count >= num_steps) {
         alarm_pattern_finished();
@@ -855,7 +976,7 @@ static void vibe_alarm() {
         // Keep the Reveille sound in step with the Reveille vibration
         bool tone_synced = (s_settings.vibe_pattern - VP_SysFirst == SYS_VIBE_REVEILLE) &&
                            (s_settings.alarm_sound == AS_SysFirst + SYS_TONE_REVEILLE);
-        alarm_step(pat, s_vibe_count, num_steps, step_ms, tone_synced);
+        alarm_step(pat, step_ms, tone_synced);
         s_vibe_count++;
       }
       return;
@@ -901,21 +1022,34 @@ static void vibe_alarm() {
       }
     }
     
-    if (s_vibe_count >= pattern_length) {
+    uint8_t step = s_vibe_count;
+#if ALARM_SOUND
+    if (step >= pattern_length) {
+      // The pattern has finished. With a Sound Delay the ring lasts longer, so keep repeating
+      // the last (strongest) step until the sound has also had the usual length of time.
+      uint32_t pattern_secs = 0;
+      for (uint8_t i = 0; i < pattern_length; i++) pattern_secs += vibe_patterns[i][0];
+      uint32_t extra = ring_extra_secs();
+      if (extra > 0 && s_vibe_count < 255 && time(NULL) < s_ring_start + (time_t)(extra + pattern_secs))
+        step = pattern_length - 1;
+    }
+#endif
+    
+    if (step >= pattern_length) {
       // If we've reach the end of the vibrate patterns...
       alarm_pattern_finished();
     } else {
       // Make increasingly long vibrate patterns for the alarm
       
       // Setup timer event for next vibe using pattern array
-      uint32_t step_ms = vibe_patterns[s_vibe_count][0] * 1000;
+      uint32_t step_ms = vibe_patterns[step][0] * 1000;
       s_vibe_timer = app_timer_register(step_ms, handle_vibe_timer, NULL);
       
       // Start current vibe (and any sound) using pattern and segment arrays
       VibePattern pat;
-      pat.durations = vibe_segments[vibe_patterns[s_vibe_count][1]];
-      pat.num_segments = vibe_patterns[s_vibe_count][2];
-      alarm_step(pat, s_vibe_count, pattern_length, step_ms, false);
+      pat.durations = vibe_segments[vibe_patterns[step][1]];
+      pat.num_segments = vibe_patterns[step][2];
+      alarm_step(pat, step_ms, false);
       
       s_vibe_count++;
     }
@@ -1262,6 +1396,13 @@ static void wakeup_handler(WakeupId id, int32_t reason) {
     // redo the alarm wakeups
     if (!s_alarm_active && !s_state.snoozing && !s_state.monitoring)
       set_wakeup(s_alarms_on ? get_next_alarm() : -1);
+  } else if (reason == WAKEUP_REASON_SNOOZE && (s_alarm_active || s_goob_active) && !s_state.snoozing) {
+    // The backup snooze wakeup (set when a ring starts, in case the app is closed mid-ring) has
+    // gone off while the alarm is still ringing. That happens when a ring outlasts the snooze
+    // period, e.g. a 3-minute Sound Delay with a 3-minute snooze. Restarting the alarm here would
+    // restart the ring, including the Sound Delay, so leave the ring alone and just move the
+    // backup on, so there's still one if the app gets closed.
+    set_wakeup(NEXT_ALARM_SNOOZE);
   } else {
     // Clear last reset day since either normal alarm or smart alarm is now active 
     set_lastresetday(0);
